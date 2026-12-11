@@ -59,9 +59,25 @@ const P: Params = {
 const SOL = 1_000_000_000;
 const PROBE_SOL = 0.015; // > 0.01 guardrail minimum, with fee headroom
 const PROBE_TARGET = 22; // counted distinct round-trip mints to bank
+// Probe venue quality bar: real reserve >= 8 SOL keeps the 0.015 SOL probe far
+// under the 1%-of-reserve cap and the curve deep enough that the round trip
+// costs little more than fees; activity within 50 slots means the sell side
+// will actually fill promptly. Calmness is scored over a 60-slot window,
+// half the entry window, so a probe avoids buying into a fresh spike.
+const PROBE_MIN_REAL_SOL = 8;
+const PROBE_RECENT_SLOTS = 50;
+const PROBE_FLOW_SLOTS = 60;
 const WINDOW_SECS = 6 * 3600; // final window length; pacing assumption
 const ENTRY_CUTOFF_SECS = WINDOW_SECS - 20 * 60; // no new selective entries late
 const MAX_CONCURRENT = 4; // leave one position slot free for probes/exits
+// Long-high lookback for the dip measure: ~2500 slots (~17 min) of tape, well
+// beyond the 120-slot entry window, so dipFromHigh reflects the coin's recent
+// range rather than just the current push. Tape is pruned at 3000 slots, so
+// this stays inside what is retained.
+const LONG_HIGH_SLOTS = 2500;
+// Entry requires the last price within 10% of the window high: the push is
+// still live, not already fading (a fade after a spike is the usual rug shape).
+const NEAR_HIGH_MIN = 0.9;
 
 interface TapeTrade { slot: number; buy: boolean; sol: number; user: string; price: number }
 interface Coin {
@@ -148,9 +164,9 @@ function flow(c: Coin, slot: number, windowSlots: number): Flow {
   }
   let maxShare = 0;
   for (const v of byBuyer.values()) if (buySol > 0) maxShare = Math.max(maxShare, v / buySol);
-  // Dip is measured against a longer high (up to ~2500 slots of tape).
+  // Dip is measured against the longer high (see LONG_HIGH_SLOTS).
   let longHigh = high;
-  const longFrom = slot - 2500;
+  const longFrom = slot - LONG_HIGH_SLOTS;
   for (const t of c.tape) if (t.slot >= longFrom && t.price > longHigh) longHigh = t.price;
   return {
     net, buys, buyers: byBuyer.size, buySol, maxBuyerShare: maxShare,
@@ -173,7 +189,7 @@ function entrySignal(c: Coin, slot: number): boolean {
   if (f.maxBuyerShare > P.maxBuyerShare) return false;
   if (!f.lastBuy) return false;
   if (f.priceUp < P.minPriceUp || f.priceUp > P.maxPriceUp) return false;
-  if (f.nearHigh < 0.9) return false;
+  if (f.nearHigh < NEAR_HIGH_MIN) return false;
   return true;
 }
 
@@ -296,9 +312,9 @@ await runBot({
       for (const c of touched) {
         if (counted.has(c.mint) || boughtBig.has(c.mint)) continue;
         if (state.positions.has(c.mint) || pendingBuy.has(c.mint)) continue;
-        if (c.realSol < 8 || slot - c.lastTradeSlot > 50) continue;
+        if (c.realSol < PROBE_MIN_REAL_SOL || slot - c.lastTradeSlot > PROBE_RECENT_SLOTS) continue;
         if (state.maxBuyLamports(c.mint) < BigInt(Math.floor(PROBE_SOL * SOL))) continue;
-        const f = flow(c, slot, 60);
+        const f = flow(c, slot, PROBE_FLOW_SLOTS);
         const score = Math.abs(f.priceUp) + Math.abs(f.net) / Math.max(c.realSol, 1);
         if (score < bestScore) { bestScore = score; best = c; }
       }
